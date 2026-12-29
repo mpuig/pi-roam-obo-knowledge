@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { cpSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
-import { BACKGROUND_CONTEXT as context, Workspace } from "@earendil-works/pi-roam/v1";
+import { BACKGROUND_CONTEXT as context, Request, type RequestId, Workspace } from "@earendil-works/pi-roam/v1";
 import { owner, TEST_MODEL_PROVIDER, testHarness, testServer, thingsStore } from "@earendil-works/pi-roam/v1/testing";
 import { fauxAssistantMessage, fauxText, fauxToolCall } from "@earendil-works/pi-roam/v1/worker";
 import { Collection, Tools } from "../contract.ts";
@@ -108,6 +108,30 @@ export default defineFacet((_host,self)=>self.contribute(HarnessPlugins,[defineE
 		`const byAuto=await tools.obo__knowledge__tools__search({query:"Release"});const byName=await tools.obo__knowledge__tools__status({collection:"engineering notes"});return [byAuto.items.length,byName.last.status]`,
 	);
 	assert.deepEqual(JSON.parse(autoResult.slice(autoResult.indexOf("["))), [2, "ok"]);
+
+	// Agent proposes adding a new feed source -> raises Inbox request, never mutates before Admin approves.
+	const proposalText = await invoke(
+		`return await tools.obo__knowledge__tools__add_sources({sources:[{name:"Release Changelog",url:"https://example.net/releases.xml"}]})`,
+	);
+	const proposal = JSON.parse(proposalText.slice(proposalText.indexOf("{"))) as { request: RequestId };
+	const beforeApproval = await invoke(`return [(await tools.obo__knowledge__tools__status({})).sources.length]`);
+	assert.deepEqual(JSON.parse(beforeApproval.slice(beforeApproval.indexOf("["))), [1]);
+	await server.host.root(
+		async (ctx) => {
+			const req = await ctx.get(Request, { request: proposal.request });
+			await req.answer!({ answer: { approve: true } }, ctx);
+		},
+		context,
+		{ principal },
+	);
+	// Wait briefly for server watcher to apply approved sources.
+	let afterCount = 1;
+	for (let i = 0; i < 20 && afterCount < 2; i++) {
+		await new Promise((r) => setTimeout(r, 50));
+		const nextText = await invoke(`return [(await tools.obo__knowledge__tools__status({})).sources.length]`);
+		afterCount = JSON.parse(nextText.slice(nextText.indexOf("[")))[0];
+	}
+	assert.equal(afterCount, 2);
 	if (process.env.TEST_VAULT) {
 		h.respond([
 			fauxAssistantMessage([fauxToolCall("bash", { command: "touch demo" })], { stopReason: "toolUse" }),

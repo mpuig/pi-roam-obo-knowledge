@@ -10,6 +10,7 @@ import {
 import { switchesPage } from "@earendil-works/pi-roam/v1/web/harness";
 import { useCallback, useEffect, useState } from "react";
 import {
+	AddSources,
 	Attention,
 	type Changes,
 	Collection,
@@ -67,6 +68,7 @@ export default defineFacet((_host, self) => {
 		views: [{ id: View, title: msg("view"), area: "main", component: Library, read: [] }],
 	});
 	requestForm(self, Attention);
+	requestForm(self, AddSources);
 	switchesPage(self, Tools, {
 		makeRow: CheckRow,
 		title: msg("tools"),
@@ -79,6 +81,7 @@ export default defineFacet((_host, self) => {
 			read: { label: msg("evidence") },
 			status: { label: msg("status") },
 			changes: { label: msg("changes") },
+			add_sources: { label: msg("addSources") },
 		},
 	});
 	self.contribute(Translations, messages.translations);

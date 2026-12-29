@@ -24,12 +24,14 @@ export const messages = knowledge.messages({
 		view: "Library",
 		tools: "Knowledge tools",
 		attention: "Feed coverage interrupted",
-		note: "Allow agents to consult collections they can read.",
+		addSourcesTitle: "Add feed sources",
+		note: "Allow agents to consult collections they can read or propose new sources for approval.",
 		hidden: "Knowledge tools are hidden here.",
 		search: "Search",
 		changes: "Changes",
 		status: "Status",
 		evidence: "Read evidence",
+		addSources: "Propose sources",
 	},
 });
 export const View = knowledge.view("library");
@@ -155,7 +157,7 @@ export const Collection = knowledge.thing("collection", {
 	input: obj({}),
 });
 export const CollectionId = str<IdOf<typeof Collection>>({ min: 1, max: 256 });
-export const switches = ["status", "search", "read", "changes"] as const;
+export const switches = ["status", "search", "read", "changes", "add_sources"] as const;
 export const Tools = knowledge.thing("tools", toolSwitches(switches, "Knowledge tools"));
 export const Attention = knowledge.request("attention", {
 	version: 1,
@@ -165,4 +167,26 @@ export const Attention = knowledge.request("attention", {
 	title: messages.message("attention"),
 	describe: ({ source, reason }) => `Feed check incomplete for ${source} (${reason})`,
 	waiting: "Waiting for an administrator to acknowledge the coverage gap",
+});
+export const AddSources = knowledge.request("add-sources", {
+	version: 1,
+	input: obj({
+		collection: CollectionId,
+		collectionName: str({ max: 200 }),
+		sources: arr(obj(source), { min: 1, max: 100 }),
+	}),
+	answer: obj({ approve: bool() }),
+	answeredBy: { atLeast: admin },
+	raisedBy: "agents",
+	workerRaise: true,
+	title: messages.message("addSourcesTitle"),
+	describe: ({ collectionName, sources }) => {
+		const preview = sources
+			.slice(0, 3)
+			.map((s) => s.name)
+			.join(", ");
+		const more = sources.length > 3 ? ` +${sources.length - 3} more` : "";
+		return `Add ${sources.length} feed${sources.length === 1 ? "" : "s"} to ${collectionName}: ${preview}${more}`;
+	},
+	waiting: "Waiting for an administrator to approve adding these feed sources",
 });

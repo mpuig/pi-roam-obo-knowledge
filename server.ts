@@ -1,9 +1,23 @@
 import { existsSync, mkdirSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
-import { contribute, defineFacet, type IdOf, invalid, ThingPlace, type WorkspaceId } from "@earendil-works/pi-roam/v1";
+import {
+	allow,
+	BACKGROUND_CONTEXT,
+	constant,
+	contribute,
+	defineFacet,
+	deny,
+	type IdOf,
+	invalid,
+	type RequestId,
+	ThingPlace,
+	until,
+	type WorkspaceId,
+} from "@earendil-works/pi-roam/v1";
 import { switchesValue } from "@earendil-works/pi-roam/v1/harness";
 import {
+	RequestOutcomeOf,
 	raiseAsServer,
 	ServerRuntime,
 	serveRequestTypes,
@@ -11,14 +25,23 @@ import {
 	thingServer,
 } from "@earendil-works/pi-roam/v1/server";
 import { serveToolSwitches } from "@earendil-works/pi-roam/v1/server/harness";
-import { Attention, Collection, switches, Tools } from "./contract.ts";
+import { AddSources, Attention, Collection, switches, Tools } from "./contract.ts";
+import { KnowledgeBridge } from "./lib/bridge.ts";
 import { configure, Engine } from "./lib/engine.ts";
 import { rebuild } from "./lib/export.ts";
-import type { Transport } from "./lib/network.ts";
+import { type Transport, target } from "./lib/network.ts";
 import { Store } from "./lib/store.ts";
 import { knowledge } from "./plugin.ts";
 
-const Switches = knowledge.thingValue(Tools, "switches", switchesValue(switches));
+const baseSwitches = switchesValue(switches);
+const Switches = knowledge.thingValue(Tools, "switches", {
+	...baseSwitches,
+	version: 2,
+	migrate: (old) => {
+		const allowed = new Set<string>([...switches, "manage"]);
+		return Array.isArray(old) ? old.filter((s): s is string => typeof s === "string" && allowed.has(s)) : [];
+	},
+});
 type Options = { root?: string; transport?: Transport; now?: () => number; interval?: number };
 const encode = (value: string) => Buffer.from(value).toString("base64url");
 function folders(path: string) {
@@ -30,9 +53,10 @@ function folders(path: string) {
 }
 export function createServer({ root, transport, now = Date.now, interval = 3000 }: Options = {}) {
 	return defineFacet((host, facet) => {
-		serveRequestTypes(facet, [Attention]);
+		serveRequestTypes(facet, [Attention, AddSources]);
 		serveToolSwitches(host, Tools, switches, Switches);
 		const engines = new Map<string, Engine>();
+		const trackedAddRequests = new Set<string>();
 		function open(base: string, workspace: WorkspaceId, thing: IdOf<typeof Collection>) {
 			const path = join(base, encode(workspace), encode(thing));
 			let engine = engines.get(path);
@@ -42,6 +66,62 @@ export function createServer({ root, transport, now = Date.now, interval = 3000 
 			}
 			return engine;
 		}
+		host.serve(
+			KnowledgeBridge,
+			(_params, _principal, _admitted, objSelf) => {
+				const runtime = objSelf.registry(ServerRuntime);
+				return {
+					trackAddSources: async ({ request, collection, sources }) => {
+						const validated: { name: string; url: string }[] = [];
+						for (const item of sources) {
+							const cleanName = item.name.trim();
+							if (!cleanName) throw invalid("args", "Feed name must not be empty.");
+							try {
+								validated.push({ name: cleanName, url: target(item.url).href });
+							} catch {
+								throw invalid("args", `Blocked or invalid feed URL: ${item.url}`);
+							}
+						}
+						if (trackedAddRequests.has(request)) return { tracked: true };
+						const serverHost = runtime.value.host;
+						if (!serverHost) return { tracked: false };
+						trackedAddRequests.add(request);
+						void serverHost
+							.root(async (rootCtx) => {
+								try {
+									const outcomeRef = await rootCtx.get(RequestOutcomeOf, { request: request as RequestId });
+									const settled = await until(outcomeRef.outcome, (v) => v.kind !== "open", rootCtx);
+									if (
+										settled.kind === "resolved" &&
+										typeof settled.result === "object" &&
+										settled.result !== null &&
+										"approve" in settled.result &&
+										settled.result.approve === true
+									) {
+										const place = await rootCtx.get(ThingPlace, { thing: collection });
+										const workspace = place.workspace.value;
+										if (!workspace) return;
+										const base = root ?? join(runtime.value.dataDir, "server", "obo.knowledge");
+										open(base, workspace, collection).db.add(validated);
+									}
+								} finally {
+									trackedAddRequests.delete(request);
+								}
+							}, BACKGROUND_CONTEXT)
+							.catch(() => {
+								trackedAddRequests.delete(request);
+							});
+						return { tracked: true };
+					},
+				};
+			},
+			{
+				admit: (_params, principal) =>
+					principal.kind === "worker" || principal.kind === "server"
+						? constant(allow({}))
+						: constant(deny("obo.knowledge: workers only")),
+			},
+		);
 		// The host contribution outlives individual readers. Recheck placement before resuming a database on startup.
 		contribute(host, knowledge.id("scheduler"), (self) => {
 			const runtime = self.registry(ServerRuntime);
