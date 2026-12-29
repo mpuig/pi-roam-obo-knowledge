@@ -1,0 +1,50 @@
+.library {
+	padding: 1.25rem;
+	max-width: 62rem;
+	margin: auto;
+	overflow-wrap: anywhere;
+	line-height: 1.55;
+	display: grid;
+	gap: 0.85rem;
+}
+.library form {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 0.45rem;
+}
+.library article,
+.library section,
+.library header {
+	border-bottom: 1px solid color-mix(in srgb, currentColor 18%, transparent);
+	padding: 0.8rem 0;
+}
+.library small {
+	opacity: 0.8;
+}
+.library label {
+	display: block;
+	padding: 0.35rem 0;
+}
+.library :is(button, input, select) {
+	border: 1px solid color-mix(in srgb, currentColor 25%, transparent);
+	padding: 0.42rem 0.7rem;
+	border-radius: 0.45rem;
+	color: inherit;
+	background: transparent;
+	font: inherit;
+	max-width: 100%;
+}
+.library button {
+	cursor: pointer;
+	margin-right: 0.35rem;
+}
+.library button:hover {
+	background: color-mix(in srgb, currentColor 10%, transparent);
+}
+.library button:disabled {
+	opacity: 0.55;
+}
+.library [role="alert"] {
+	border-left: 3px solid #d78040;
+	padding-left: 0.8rem;
+}

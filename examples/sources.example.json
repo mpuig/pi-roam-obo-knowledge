@@ -1,0 +1,5 @@
+[
+	{ "name": "Engineering Notes", "url": "https://example.org/engineering/feed.xml" },
+	{ "name": "Release Changelog", "url": "https://example.net/releases/atom.xml" },
+	{ "name": "Research Digest", "url": "https://example.com/research/rss.xml" }
+]

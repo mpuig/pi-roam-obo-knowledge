@@ -1,0 +1,8 @@
+{
+	"$schema": "https://pi.dev/schemas/pi-roam-plugin.schema.json",
+	"name": "obo.knowledge",
+	"version": "0.1.0",
+	"title": "Obo Knowledge",
+	"description": "Local feed collections with searchable revision history",
+	"requires": ["pi.harness"]
+}
