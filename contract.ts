@@ -29,6 +29,7 @@ export const messages = knowledge.messages({
 		hidden: "Knowledge tools are hidden here.",
 		search: "Search",
 		changes: "Changes",
+		events: "Availability events",
 		status: "Status",
 		evidence: "Read evidence",
 		addSources: "Propose sources",
@@ -48,6 +49,7 @@ export const read = {
 	length: opt(int({ min: 1, max: 8000 })),
 };
 export const changes = { ...page, since: time, until: opt(time) };
+export const events = { ...page, since: time, until: opt(time) };
 const authority = lit("external-untrusted");
 const evidence = {
 	authority,
@@ -65,6 +67,9 @@ const evidence = {
 	source: str(),
 	contentKind: str(),
 	truncated: int(),
+	periodo: nullableText,
+	tags: arr(str({ max: 64 }), { max: 32 }),
+	absent: bool(),
 };
 export const Results = obj({
 	authority,
@@ -83,7 +88,44 @@ export const Changes = obj({
 	gaps: arr(obj({ gapFrom: time, gapTo: time })),
 	gapsTruncated: bool(),
 });
-const source = { name: str({ min: 1, max: 100 }), url: str({ min: 1, max: 4096 }) };
+export const Events = obj({
+	authority,
+	items: arr(
+		obj({
+			id,
+			sourceId: id,
+			source: str(),
+			documentId: id,
+			title: str({ max: 512 }),
+			event: union([lit("absent"), lit("reappeared")]),
+			occurredAt: time,
+			day: str(),
+		}),
+		{ max: 30 },
+	),
+	nextCursor: nullableTime,
+});
+const feedSource = { name: str({ min: 1, max: 100 }), url: str({ min: 1, max: 4096 }) };
+export const FolderList = obj({
+	status: str(),
+	roots: arr(
+		obj({
+			id: str({ min: 1, max: 64 }),
+			name: str({ min: 1, max: 100 }),
+			exclusions: arr(str({ max: 256 }), { max: 100 }),
+			connected: bool(),
+		}),
+		{ max: 100 },
+	),
+});
+export const FolderPreview = obj({
+	rootId: str({ min: 1, max: 64 }),
+	name: str({ min: 1, max: 100 }),
+	noteCount: int({ min: 0 }),
+	exclusions: arr(str({ max: 256 }), { max: 100 }),
+	truncated: bool(),
+	warning: str(),
+});
 export const Status = obj({
 	settings: obj({
 		enabled: int(),
@@ -92,6 +134,11 @@ export const Status = obj({
 		nextDueAt: nullableTime,
 		gapFrom: nullableTime,
 		gapTo: nullableTime,
+		fsPollEnabled: int(),
+		fsPollIntervalMinutes: int(),
+		fsPollNextDueAt: nullableTime,
+		fsPollGapFrom: nullableTime,
+		fsPollGapTo: nullableTime,
 	}),
 	last: union([
 		obj({ id, trigger: str(), slotKey: nullableText, startedAt: time, finishedAt: nullableTime, status: str() }),
@@ -99,12 +146,18 @@ export const Status = obj({
 	]),
 	sources: arr(
 		obj({
-			...source,
 			id,
+			name: str({ min: 1, max: 100 }),
+			kind: union([lit("feed"), lit("filesystem")]),
+			url: nullableText,
+			rootId: nullableText,
 			enabled: int(),
 			lastAttemptAt: nullableTime,
 			lastSuccessAt: nullableTime,
 			errorCode: nullableText,
+			authStatus: nullableText,
+			pendingRemovalToken: nullableText,
+			pendingRemovalCount: int(),
 		}),
 		{ max: 100 },
 	),
@@ -138,26 +191,51 @@ export const Collection = knowledge.thing("collection", {
 		search: method(obj(search), Results),
 		read: method(obj(read), Document),
 		changes: method(obj(changes), Changes),
-		add: method(obj({ sources: arr(obj(source), { min: 1, max: 100 }) })),
+		events: method(obj(events), Events),
+		add: method(obj({ sources: arr(obj(feedSource), { min: 1, max: 100 }) })),
 		toggle: method(obj({ sourceId: id, enabled: bool() })),
 		schedule: method(obj({ enabled: bool(), time: str({ max: 5 }), zone: str({ max: 80 }) })),
 		sync: method(obj({}), id),
 		rebuild: method(),
 		directory: method(obj({}), str()),
+		listFolders: method(obj({}), FolderList),
+		previewFolder: method(obj({ rootId: str({ min: 1, max: 64 }) }), FolderPreview),
+		connectFolder: method(obj({ rootId: str({ min: 1, max: 64 }) }), id),
+		disconnectFolder: method(obj({ sourceId: id })),
+		confirmRemovals: method(obj({ sourceId: id, token: str({ min: 1, max: 128 }) })),
+		configurePolling: method(obj({ enabled: bool(), intervalMinutes: int({ min: 1, max: 1440 }) })),
 	},
 	ticks: {
-		consult: { label: messages.message("read"), gives: ["status", "search", "read", "changes"], atLeast: viewer },
+		consult: {
+			label: messages.message("read"),
+			gives: ["status", "search", "read", "changes", "events"],
+			atLeast: viewer,
+		},
 		edit: {
 			label: messages.message("edit"),
 			for: "people",
-			gives: ["consult", "add", "toggle", "schedule", "sync", "rebuild", "directory"],
+			gives: [
+				"consult",
+				"add",
+				"toggle",
+				"schedule",
+				"sync",
+				"rebuild",
+				"directory",
+				"listFolders",
+				"previewFolder",
+				"connectFolder",
+				"disconnectFolder",
+				"confirmRemovals",
+				"configurePolling",
+			],
 			atLeast: admin,
 		},
 	},
 	input: obj({}),
 });
 export const CollectionId = str<IdOf<typeof Collection>>({ min: 1, max: 256 });
-export const switches = ["status", "search", "read", "changes", "add_sources"] as const;
+export const switches = ["status", "search", "read", "changes", "events", "add_sources"] as const;
 export const Tools = knowledge.thing("tools", toolSwitches(switches, "Knowledge tools"));
 export const Attention = knowledge.request("attention", {
 	version: 1,
@@ -173,7 +251,7 @@ export const AddSources = knowledge.request("add-sources", {
 	input: obj({
 		collection: CollectionId,
 		collectionName: str({ max: 200 }),
-		sources: arr(obj(source), { min: 1, max: 100 }),
+		sources: arr(obj(feedSource), { min: 1, max: 100 }),
 	}),
 	answer: obj({ approve: bool() }),
 	answeredBy: { atLeast: admin },

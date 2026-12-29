@@ -1,0 +1,11 @@
+{
+	"version": 1,
+	"roots": [
+		{
+			"id": "project-notes",
+			"name": "Project Notes",
+			"path": "/path/to/your/notes",
+			"exclude": ["INDEX.md"]
+		}
+	]
+}

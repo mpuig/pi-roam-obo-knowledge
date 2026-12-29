@@ -27,8 +27,9 @@ import {
 import { serveToolSwitches } from "@earendil-works/pi-roam/v1/server/harness";
 import { AddSources, Attention, Collection, switches, Tools } from "./contract.ts";
 import { KnowledgeBridge } from "./lib/bridge.ts";
-import { configure, Engine } from "./lib/engine.ts";
+import { configure, configurePolling, Engine } from "./lib/engine.ts";
 import { rebuild } from "./lib/export.ts";
+import { FilesystemError, type FsOptions } from "./lib/filesystem.ts";
 import { type Transport, target } from "./lib/network.ts";
 import { Store } from "./lib/store.ts";
 import { knowledge } from "./plugin.ts";
@@ -36,13 +37,13 @@ import { knowledge } from "./plugin.ts";
 const baseSwitches = switchesValue(switches);
 const Switches = knowledge.thingValue(Tools, "switches", {
 	...baseSwitches,
-	version: 2,
+	version: 3,
 	migrate: (old) => {
 		const allowed = new Set<string>([...switches, "manage"]);
 		return Array.isArray(old) ? old.filter((s): s is string => typeof s === "string" && allowed.has(s)) : [];
 	},
 });
-type Options = { root?: string; transport?: Transport; now?: () => number; interval?: number };
+type Options = { root?: string; transport?: Transport; now?: () => number; interval?: number; fsOptions?: FsOptions };
 const encode = (value: string) => Buffer.from(value).toString("base64url");
 function folders(path: string) {
 	return existsSync(path)
@@ -51,17 +52,37 @@ function folders(path: string) {
 				.map((d) => Buffer.from(d.name, "base64url").toString())
 		: [];
 }
-export function createServer({ root, transport, now = Date.now, interval = 3000 }: Options = {}) {
+function safeFolderError(error: unknown, fallback: string): string {
+	if (error instanceof FilesystemError) return error.code;
+	if (
+		error instanceof Error &&
+		[
+			"Folder already connected",
+			"Maximum 100 sources",
+			"Folder not found",
+			"Confirmation token invalid or expired",
+			"Missing set changed; fresh confirmation required",
+		].includes(error.message)
+	) {
+		return error.message;
+	}
+	return fallback;
+}
+export function createServer({ root, transport, now = Date.now, interval = 3000, fsOptions }: Options = {}) {
 	return defineFacet((host, facet) => {
 		serveRequestTypes(facet, [Attention, AddSources]);
 		serveToolSwitches(host, Tools, switches, Switches);
 		const engines = new Map<string, Engine>();
 		const trackedAddRequests = new Set<string>();
-		function open(base: string, workspace: WorkspaceId, thing: IdOf<typeof Collection>) {
+		function open(base: string, workspace: WorkspaceId, thing: IdOf<typeof Collection>, dataDir?: string) {
 			const path = join(base, encode(workspace), encode(thing));
 			let engine = engines.get(path);
 			if (!engine) {
-				engine = new Engine(new Store(path), transport, now);
+				const mergedFs: FsOptions = {
+					...fsOptions,
+					forbiddenDirs: [...(fsOptions?.forbiddenDirs ?? []), ...(dataDir ? [dataDir] : [])],
+				};
+				engine = new Engine(new Store(path), transport, now, mergedFs);
 				engines.set(path, engine);
 			}
 			return engine;
@@ -102,7 +123,7 @@ export function createServer({ root, transport, now = Date.now, interval = 3000 
 										const workspace = place.workspace.value;
 										if (!workspace) return;
 										const base = root ?? join(runtime.value.dataDir, "server", "obo.knowledge");
-										open(base, workspace, collection).db.add(validated);
+										open(base, workspace, collection, runtime.value.dataDir).db.add(validated);
 									}
 								} finally {
 									trackedAddRequests.delete(request);
@@ -135,7 +156,7 @@ export function createServer({ root, transport, now = Date.now, interval = 3000 
 					const place = places.get(thing) ?? (await locate(thing));
 					places.set(thing, place);
 					if (place.workspace.value !== workspace || signal?.aborted) return;
-					const engine = open(base, place.workspace.value, thing);
+					const engine = open(base, place.workspace.value, thing, runtime.value.dataDir);
 					await engine.tick(signal);
 					if (signal?.aborted || place.workspace.value !== workspace) return;
 					const status = engine.status();
@@ -189,7 +210,12 @@ export function createServer({ root, transport, now = Date.now, interval = 3000 
 				function current() {
 					const workspace = place.workspace.value;
 					if (!workspace) throw invalid("args", "Collection unavailable");
-					return open(root ?? join(runtime.value.dataDir, "server", "obo.knowledge"), workspace, thing);
+					return open(
+						root ?? join(runtime.value.dataDir, "server", "obo.knowledge"),
+						workspace,
+						thing,
+						runtime.value.dataDir,
+					);
 				}
 				return {
 					status: async () => current().status(),
@@ -208,6 +234,13 @@ export function createServer({ root, transport, now = Date.now, interval = 3000 
 						}
 					},
 					changes: async (args) => current().db.changes({ ...args, until: args.until ?? now() + 1 }),
+					events: async (args) => {
+						try {
+							return current().db.events({ ...args, until: args.until ?? now() + 1 });
+						} catch {
+							throw invalid("args", "Invalid time range.");
+						}
+					},
 					add: async ({ sources }) => {
 						try {
 							current().db.add(sources);
@@ -217,6 +250,11 @@ export function createServer({ root, transport, now = Date.now, interval = 3000 
 						}
 					},
 					toggle: async ({ enabled, sourceId }) => {
+						const src = current().db.sources.find((s) => s.id === sourceId);
+						if (!src) throw invalid("args", "Source not found.");
+						if (src.kind === "filesystem" && enabled && src.authStatus && src.authStatus !== "ok") {
+							throw invalid("args", "Folder authorization must be re-linked before resuming.");
+						}
 						current().db.exec("update sources set enabled=? where id=?", +enabled, sourceId);
 						return null;
 					},
@@ -237,6 +275,45 @@ export function createServer({ root, transport, now = Date.now, interval = 3000 
 						const path = join(current().db.root, "export");
 						mkdirSync(path, { recursive: true, mode: 0o700 });
 						return path;
+					},
+					listFolders: async () => current().listFolders(),
+					previewFolder: async ({ rootId }) => {
+						try {
+							return await current().previewFolder(rootId);
+						} catch (error) {
+							throw invalid("args", safeFolderError(error, "Folder unavailable."));
+						}
+					},
+					connectFolder: async ({ rootId }) => {
+						try {
+							return await current().connectFolder(rootId);
+						} catch (error) {
+							throw invalid("args", safeFolderError(error, "Unable to connect folder."));
+						}
+					},
+					disconnectFolder: async ({ sourceId }) => {
+						try {
+							current().disconnectFolder(sourceId);
+							return null;
+						} catch (error) {
+							throw invalid("args", safeFolderError(error, "Unable to disconnect folder."));
+						}
+					},
+					confirmRemovals: async ({ sourceId, token }) => {
+						try {
+							await current().confirmRemovals(sourceId, token);
+							return null;
+						} catch (error) {
+							throw invalid("args", safeFolderError(error, "Unable to confirm removals."));
+						}
+					},
+					configurePolling: async ({ enabled, intervalMinutes }) => {
+						try {
+							configurePolling(current().db, enabled, intervalMinutes, now());
+							return null;
+						} catch {
+							throw invalid("args", "Use an integer interval between 1 and 1440 minutes.");
+						}
 					},
 				};
 			},

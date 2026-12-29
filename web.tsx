@@ -15,6 +15,9 @@ import {
 	type Changes,
 	Collection,
 	type Document,
+	type Events,
+	type FolderList,
+	type FolderPreview,
 	messages,
 	type Results,
 	type Snapshot,
@@ -81,6 +84,7 @@ export default defineFacet((_host, self) => {
 			read: { label: msg("evidence") },
 			status: { label: msg("status") },
 			changes: { label: msg("changes") },
+			events: { label: msg("events") },
 			add_sources: { label: msg("addSources") },
 		},
 	});
@@ -95,6 +99,10 @@ function Library({ held, thing }: ThingViewProps<typeof Collection>) {
 	const [importOpen, setImportOpen] = useState(false);
 	const [importText, setImportText] = useState("");
 	const [excluded, setExcluded] = useState<string[]>([]);
+	const [folderOpen, setFolderOpen] = useState(false);
+	const [folderList, setFolderList] = useState<Static<typeof FolderList>>();
+	const [folderPreview, setFolderPreview] = useState<Static<typeof FolderPreview>>();
+	const [pollInterval, setPollInterval] = useState<string>();
 	const [name, setName] = useState(""),
 		[url, setUrl] = useState("");
 	const [time, setTime] = useState<string>(),
@@ -102,6 +110,7 @@ function Library({ held, thing }: ThingViewProps<typeof Collection>) {
 	const [source, setSource] = useState(""),
 		[query, setQuery] = useState("");
 	const [results, setResults] = useState<Static<typeof Results> | Static<typeof Changes>>();
+	const [eventList, setEventList] = useState<Static<typeof Events>>();
 	const [doc, setDoc] = useState<Static<typeof Document>>();
 	const [path, setPath] = useState("");
 	const [active, setActive] = useState({ query: "", source: "" });
@@ -134,6 +143,7 @@ function Library({ held, thing }: ThingViewProps<typeof Collection>) {
 	async function find(q: string, s: string, cursor = 0) {
 		setError("");
 		setDoc(undefined);
+		setEventList(undefined);
 		const sourceId = Number(s) || undefined;
 		const since = civil(localDay(Date.now(), settings.timezone), "00:00", settings.timezone);
 		const r = await overlap<Static<typeof Results> | Static<typeof Changes>>((ctx) =>
@@ -143,6 +153,19 @@ function Library({ held, thing }: ThingViewProps<typeof Collection>) {
 		else {
 			setActive({ query: q, source: s });
 			setResults(r.value);
+		}
+	}
+	async function loadEvents(s: string, cursor = 0) {
+		setError("");
+		setDoc(undefined);
+		setResults(undefined);
+		const sourceId = Number(s) || undefined;
+		const since = civil(localDay(Date.now(), settings.timezone), "00:00", settings.timezone);
+		const r = await overlap<Static<typeof Events>>((ctx) => access!.events({ since, sourceId, cursor }, ctx));
+		if (r.kind === "failed") setError(r.error);
+		else {
+			setActive({ query: "", source: s });
+			setEventList(r.value);
 		}
 	}
 	async function show(documentId: number, revision: number, offset = 0) {
@@ -155,9 +178,16 @@ function Library({ held, thing }: ThingViewProps<typeof Collection>) {
 			<header>
 				<strong>{last?.status ?? "idle"}</strong> · Last run {format(last?.startedAt ?? null)} · Next{" "}
 				{format(settings.nextDueAt)} · {settings.timezone}
+				{!!settings.fsPollEnabled && (
+					<>
+						{" "}
+						· Folder poll every {settings.fsPollIntervalMinutes}m (next {format(settings.fsPollNextDueAt)})
+					</>
+				)}
 			</header>
 			<small>
-				Collection {thing} · Only the available feed window is collected. Downtime can leave permanent gaps.
+				Collection {thing} · Feeds collect only the available feed window; folders snapshot local Markdown on sync.
+				Downtime can leave gaps.
 			</small>
 			{settings.gapFrom !== null && (
 				<p>
@@ -185,6 +215,14 @@ function Library({ held, thing }: ThingViewProps<typeof Collection>) {
 				>
 					Today
 				</button>
+				<button
+					type="button"
+					onClick={() => {
+						void loadEvents(source);
+					}}
+				>
+					Events
+				</button>
 				<select aria-label="Source" value={source} onChange={(e) => setSource(e.target.value)}>
 					<option value="">All sources</option>
 					{sources.map((s) => (
@@ -203,6 +241,25 @@ function Library({ held, thing }: ThingViewProps<typeof Collection>) {
 				/>
 				<button type="submit">Search</button>
 			</form>
+			{eventList && (
+				<section>
+					<b>Availability events</b>
+					{!eventList.items.length && <p>No availability events recorded today.</p>}
+					{eventList.items.map((ev) => (
+						<article key={ev.id}>
+							<button type="button" onClick={() => show(ev.documentId, 1)}>
+								{ev.title || "Untitled"} (#{ev.documentId})
+							</button>{" "}
+							· <strong>{ev.event}</strong> · {ev.source} · {format(ev.occurredAt)}
+						</article>
+					))}
+					{eventList.nextCursor !== null && (
+						<button type="button" onClick={() => loadEvents(active.source, eventList.nextCursor!)}>
+							Next events
+						</button>
+					)}
+				</section>
+			)}
 			{results && (
 				<section>
 					<b>
@@ -216,7 +273,9 @@ function Library({ held, thing }: ThingViewProps<typeof Collection>) {
 							<button type="button" onClick={() => show(v.documentId, v.revision)}>
 								{v.title || "Untitled"} · r{v.revision}
 							</button>{" "}
-							{v.source} · {format(v.fetchedAt)}
+							{v.absent && <strong>[absent]</strong>} {v.source} · {format(v.fetchedAt)}
+							{v.periodo && <> · {v.periodo}</>}
+							{v.tags.length > 0 && <> · [{v.tags.join(", ")}]</>}
 							{"excerpt" in v && <p>{v.excerpt}</p>}
 						</article>
 					))}
@@ -229,10 +288,14 @@ function Library({ held, thing }: ThingViewProps<typeof Collection>) {
 			)}
 			{doc && (
 				<section>
-					<h3>{doc.title}</h3>
+					<h3>
+						{doc.title} {doc.absent && <small>[absent]</small>}
+					</h3>
 					<p>
 						{doc.source} · #{doc.documentId} · r{doc.revision} of {doc.currentRevision} · {doc.contentKind}{" "}
 						{doc.truncated ? "(truncated)" : ""}
+						{doc.periodo && <> · Period {doc.periodo}</>}
+						{doc.tags.length > 0 && <> · Tags: {doc.tags.join(", ")}</>}
 					</p>
 					<small>
 						Published {format(doc.publishedAt)} · First seen {format(doc.firstSeenAt)} · Detected{" "}
@@ -264,16 +327,46 @@ function Library({ held, thing }: ThingViewProps<typeof Collection>) {
 			<h3>Sources · {sources.length}</h3>
 			{sources.map((s) => {
 				const r = progress.find((x) => x.sourceId === s.id);
+				const sourceLabel =
+					s.kind === "filesystem"
+						? `Folder · ${s.rootId ?? "disconnected"}`
+						: `Feed · ${s.url ? new URL(s.url).hostname : "—"}`;
+				const canToggle = s.kind === "feed" || !s.authStatus || s.authStatus === "ok";
 				return (
 					<article key={s.id}>
-						<strong>{s.name}</strong> · {new URL(s.url).hostname} · {s.enabled ? "Active" : "Paused"}{" "}
-						{edit && (
+						<strong>{s.name}</strong> · {sourceLabel} ·{" "}
+						{s.authStatus && s.authStatus !== "ok" ? s.authStatus : s.enabled ? "Active" : "Paused"}{" "}
+						{edit && canToggle && (
 							<button
 								type="button"
 								onClick={() => change((ctx) => edit.toggle({ sourceId: s.id, enabled: !s.enabled }, ctx))}
 							>
 								{s.enabled ? "Pause" : "Resume"}
 							</button>
+						)}
+						{edit && s.kind === "filesystem" && s.authStatus !== "disconnected" && (
+							<button
+								type="button"
+								onClick={() => change((ctx) => edit.disconnectFolder({ sourceId: s.id }, ctx))}
+							>
+								Disconnect
+							</button>
+						)}
+						{edit && s.pendingRemovalToken && s.pendingRemovalCount > 0 && (
+							<div role="alert">
+								{s.pendingRemovalCount} notes missing from folder. Confirm to mark them absent (history stays
+								readable).{" "}
+								<button
+									type="button"
+									onClick={() =>
+										change((ctx) =>
+											edit.confirmRemovals({ sourceId: s.id, token: s.pendingRemovalToken! }, ctx),
+										)
+									}
+								>
+									Confirm removals
+								</button>
+							</div>
 						)}
 						<div>
 							Last success {format(s.lastSuccessAt)} {s.errorCode}
@@ -295,6 +388,21 @@ function Library({ held, thing }: ThingViewProps<typeof Collection>) {
 						</button>
 						<button
 							type="button"
+							onClick={async () => {
+								const next = !folderOpen;
+								setFolderOpen(next);
+								setFolderPreview(undefined);
+								if (next) {
+									const r = await overlap((ctx) => edit.listFolders({}, ctx));
+									if (r.kind === "done") setFolderList(r.value);
+									else setError(r.error);
+								}
+							}}
+						>
+							Add folder
+						</button>
+						<button
+							type="button"
 							onClick={() => {
 								setImportOpen((open) => !open);
 								setExcluded([]);
@@ -303,6 +411,69 @@ function Library({ held, thing }: ThingViewProps<typeof Collection>) {
 							Import JSON
 						</button>
 					</div>
+					{folderOpen && (
+						<fieldset>
+							<legend>Add local Markdown folder</legend>
+							{!folderList && <p>Loading authorized folders…</p>}
+							{folderList && folderList.status !== "ok" && (
+								<p>
+									No authorized folders available ({folderList.status}). Create{" "}
+									<code>filesystem-roots.json</code> next to <code>collection.sqlite</code> on the server
+									(locate the directory with <code>pi-roam paths</code>).
+								</p>
+							)}
+							{folderList && folderList.status === "ok" && folderList.roots.length === 0 && (
+								<p>Manifest contains no folders.</p>
+							)}
+							{folderList &&
+								folderList.status === "ok" &&
+								folderList.roots.map((root) => (
+									<div key={root.id}>
+										<strong>{root.name}</strong> (<code>{root.id}</code>)
+										{root.exclusions.length > 0 && <> · Excludes: {root.exclusions.join(", ")}</>}{" "}
+										{root.connected ? (
+											<small>Connected</small>
+										) : (
+											<button
+												type="button"
+												onClick={async () => {
+													setError("");
+													const r = await overlap((ctx) => edit.previewFolder({ rootId: root.id }, ctx));
+													if (r.kind === "done") setFolderPreview(r.value);
+													else setError(r.error);
+												}}
+											>
+												Preview
+											</button>
+										)}
+									</div>
+								))}
+							{folderPreview && (
+								<div>
+									<p>
+										<strong>{folderPreview.name}</strong>: {folderPreview.noteCount} eligible Markdown note
+										{folderPreview.noteCount === 1 ? "" : "s"}
+										{folderPreview.truncated ? " (partial preview — limits reached)" : ""}.
+										{folderPreview.exclusions.length > 0 && (
+											<> Exclusions: {folderPreview.exclusions.join(", ")}.</>
+										)}
+									</p>
+									<p role="alert">{folderPreview.warning}</p>
+									<button
+										type="button"
+										onClick={async () => {
+											if (await change((ctx) => edit.connectFolder({ rootId: folderPreview.rootId }, ctx))) {
+												setFolderOpen(false);
+												setFolderPreview(undefined);
+											}
+										}}
+									>
+										Confirm folder
+									</button>
+								</div>
+							)}
+						</fieldset>
+					)}
 					{importOpen &&
 						(() => {
 							const parsed = parseSourceList(importText);
@@ -415,6 +586,41 @@ function Library({ held, thing }: ThingViewProps<typeof Collection>) {
 								}
 							>
 								Disable schedule
+							</button>
+						)}
+					</form>
+					<h3>Folder polling</h3>
+					<form
+						onSubmit={(e) => {
+							e.preventDefault();
+							const minutes = Number.parseInt(pollInterval ?? String(settings.fsPollIntervalMinutes), 10);
+							void change((ctx) => edit.configurePolling({ enabled: true, intervalMinutes: minutes }, ctx));
+						}}
+					>
+						<input
+							type="number"
+							min={1}
+							max={1440}
+							aria-label="Polling interval minutes"
+							value={pollInterval ?? String(settings.fsPollIntervalMinutes)}
+							onChange={(e) => setPollInterval(e.target.value)}
+						/>
+						<button type="submit">
+							{settings.fsPollEnabled ? "Save folder polling" : "Enable folder polling"}
+						</button>
+						{!!settings.fsPollEnabled && (
+							<button
+								type="button"
+								onClick={() =>
+									change((ctx) =>
+										edit.configurePolling(
+											{ enabled: false, intervalMinutes: settings.fsPollIntervalMinutes },
+											ctx,
+										),
+									)
+								}
+							>
+								Disable folder polling
 							</button>
 						)}
 					</form>
